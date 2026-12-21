@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Visualizer Generator | Claude × Web Audio</title>
+<meta name="description" content="Describe a visual style and Claude writes a complete, self-contained Web Audio music visualizer from scratch.">
+<meta name="theme-color" content="#050508">
+<meta property="og:title" content="Visualizer Generator">
+<meta property="og:description" content="Describe a visual style. Claude writes the entire visualizer from scratch.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%276%27 fill=%27%23050508%27/%3E%3Cg fill=%27%237c3aed%27%3E%3Crect x=%275%27 y=%2716%27 width=%273%27 height=%2710%27/%3E%3Crect x=%2710%27 y=%2710%27 width=%273%27 height=%2716%27/%3E%3Crect x=%2715%27 y=%275%27 width=%273%27 height=%2721%27/%3E%3Crect x=%2720%27 y=%2712%27 width=%273%27 height=%2714%27/%3E%3Crect x=%2725%27 y=%2718%27 width=%273%27 height=%278%27/%3E%3C/g%3E%3C/svg%3E">
+<link rel="preconnect" href="https://unpkg.com" crossorigin>
+<style>
+  html, body { margin: 0; padding: 0; background: #050508; min-height: 100vh; }
+  #root { min-height: 100vh; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script>
+const { useState, useRef, useCallback } = React;
+
+// ── Palette ──────────────────────────────────────────────
+const C = {
+  bg: "#050508",
+  panel: "rgba(10,10,22,0.92)",
+  border: "rgba(124,58,237,0.28)",
+  accent: "#7c3aed",
+  accent2: "#06b6d4",
+  text: "#e2e8f0",
+  muted: "#64748b",
+  error: "#ef4444",
+  success: "#22c55e"
+};
+
+// ── Preset modifiers ──────────────────────────────────────
+const PRESETS = [{
+  label: "Cosmic Dark",
+  mod: "Dark void background. Purple/cyan/magenta palette. Heavy bloom on core geometry. Particle nebula feel."
+}, {
+  label: "Neon Acid",
+  mod: "Pitch black. Acid green and hot pink neon. Sharp angular geometry. Matrix-style vertical bars."
+}, {
+  label: "Ocean Depth",
+  mod: "Deep navy background. Teal and electric blue. Fluid wave rings. Bioluminescent particle drift."
+}, {
+  label: "Fire Storm",
+  mod: "Near-black background. Red, orange, yellow flame palette. Rising particle embers. Explosive beat flashes."
+}, {
+  label: "Monochrome",
+  mod: "Pure black background. White and grey only. Minimalist geometry. Cinematic grainy texture overlay."
+}, {
+  label: "Retro CRT",
+  mod: "Dark green phosphor on black. Scanlines overlay. Old oscilloscope waveform style. Vignette border."
+}];
+
+// ── Main Component ────────────────────────────────────────
+function VisualizerGenerator() {
+  const [customMod, setCustomMod] = useState("");
+  const [selectedPreset, setSelectedPreset] = useState(null);
+  const [status, setStatus] = useState("idle"); // idle | loading | done | error
+  const [result, setResult] = useState(null);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [streamText, setStreamText] = useState("");
+  const iframeRef = useRef(null);
+  const abortRef = useRef(null);
+  const buildPrompt = useCallback(() => {
+    const parts = ["Generate a complete music visualizer as a single self-contained HTML file."];
+    if (selectedPreset) parts.push(`Visual style: ${selectedPreset.mod}`);
+    if (customMod.trim()) parts.push(`Additional requirements: ${customMod.trim()}`);
+    return parts.join("\n\n");
+  }, [selectedPreset, customMod]);
+  const generate = useCallback(async () => {
+    if (status === "loading") return;
+    setStatus("loading");
+    setResult(null);
+    setStreamText("");
+    setErrorMsg("");
+    const prompt = buildPrompt();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await fetch("/api/generate-visualizer", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          prompt
+        })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error?.message || `HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let fullText = "";
+      while (true) {
+        const {
+          done,
+          value
+        } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, {
+          stream: true
+        });
+        const lines = buffer.split("\n");
+        buffer = lines.pop(); // last line may be incomplete — keep for next chunk
+
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const payload = line.slice(6).trim();
+          if (!payload) continue;
+          let evt;
+          try {
+            evt = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          if (evt.type === "content_block_delta" && evt.delta?.type === "text_delta") {
+            fullText += evt.delta.text;
+            setStreamText(fullText);
+          } else if (evt.type === "error") {
+            throw new Error(evt.error?.message || "Stream error");
+          }
+        }
+      }
+
+      // Strip markdown code fences if present
+      const clean = fullText.replace(/^```(?:html)?\s*/i, "").replace(/\s*```$/i, "").trim();
+      if (!clean.startsWith("<!DOCTYPE") && !clean.startsWith("<html")) {
+        throw new Error("Response didn't look like valid HTML — it may have been cut off. Try again.");
+      }
+      setResult(clean);
+      setStatus("done");
+    } catch (e) {
+      if (e.name === "AbortError") {
+        setErrorMsg("Generation cancelled.");
+      } else {
+        setErrorMsg(e.message || "Unknown error");
+      }
+      setStatus("error");
+    } finally {
+      abortRef.current = null;
+    }
+  }, [status, buildPrompt]);
+  const cancelGenerate = () => {
+    if (abortRef.current) abortRef.current.abort();
+  };
+  const handleDownload = () => {
+    if (!result) return;
+    const blob = new Blob([result], {
+      type: "text/html"
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "spectrum-visualizer.html";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  const handlePreview = () => {
+    if (!result || !iframeRef.current) return;
+    iframeRef.current.srcdoc = result;
+  };
+
+  // ── Styles (inline, no Tailwind for specificity control) ──
+  const s = {
+    root: {
+      minHeight: "100vh",
+      background: C.bg,
+      color: C.text,
+      fontFamily: "'Segoe UI', system-ui, sans-serif",
+      display: "flex",
+      flexDirection: "column",
+      alignItems: "center",
+      padding: "40px 20px 60px",
+      gap: "32px"
+    },
+    header: {
+      textAlign: "center"
+    },
+    title: {
+      fontSize: "13px",
+      letterSpacing: "0.4em",
+      textTransform: "uppercase",
+      color: C.muted,
+      marginBottom: "8px"
+    },
+    headline: {
+      fontSize: "clamp(28px,5vw,42px)",
+      fontWeight: 300,
+      letterSpacing: "0.05em",
+      background: `linear-gradient(135deg, ${C.accent}, ${C.accent2})`,
+      WebkitBackgroundClip: "text",
+      WebkitTextFillColor: "transparent",
+      backgroundClip: "text"
+    },
+    sub: {
+      marginTop: "10px",
+      color: C.muted,
+      fontSize: "13px",
+      lineHeight: 1.6
+    },
+    card: {
+      background: C.panel,
+      border: `1px solid ${C.border}`,
+      borderRadius: "16px",
+      padding: "24px",
+      width: "100%",
+      maxWidth: "680px",
+      backdropFilter: "blur(16px)",
+      boxShadow: `0 0 40px rgba(124,58,237,0.08)`
+    },
+    sectionLabel: {
+      fontSize: "10px",
+      letterSpacing: "0.2em",
+      textTransform: "uppercase",
+      color: C.muted,
+      marginBottom: "12px"
+    },
+    presetGrid: {
+      display: "grid",
+      gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))",
+      gap: "8px",
+      marginBottom: "24px"
+    },
+    presetBtn: active => ({
+      padding: "10px 14px",
+      border: `1px solid ${active ? C.accent : C.border}`,
+      borderRadius: "8px",
+      background: active ? `rgba(124,58,237,0.25)` : "rgba(255,255,255,0.03)",
+      color: active ? "#fff" : C.muted,
+      cursor: "pointer",
+      fontSize: "12px",
+      textAlign: "left",
+      transition: "all 0.18s",
+      lineHeight: 1.4
+    }),
+    textarea: {
+      width: "100%",
+      background: "rgba(255,255,255,0.04)",
+      border: `1px solid ${C.border}`,
+      borderRadius: "8px",
+      color: C.text,
+      fontSize: "13px",
+      padding: "12px",
+      resize: "vertical",
+      minHeight: "80px",
+      fontFamily: "inherit",
+      outline: "none",
+      boxSizing: "border-box"
+    },
+    generateBtn: loading => ({
+      width: "100%",
+      padding: "14px",
+      border: "none",
+      borderRadius: "10px",
+      background: loading ? "rgba(124,58,237,0.35)" : `linear-gradient(135deg, ${C.accent}, ${C.accent2})`,
+      color: "#fff",
+      fontSize: "15px",
+      letterSpacing: "0.06em",
+      cursor: loading ? "not-allowed" : "pointer",
+      transition: "opacity 0.2s",
+      boxShadow: loading ? "none" : `0 0 28px rgba(124,58,237,0.35)`
+    }),
+    resultCard: {
+      background: C.panel,
+      border: `1px solid ${C.border}`,
+      borderRadius: "16px",
+      padding: "24px",
+      width: "100%",
+      maxWidth: "680px"
+    },
+    actionRow: {
+      display: "flex",
+      gap: "10px",
+      marginTop: "16px"
+    },
+    actionBtn: accent => ({
+      flex: 1,
+      padding: "11px",
+      border: `1px solid ${accent ? C.accent : C.border}`,
+      borderRadius: "8px",
+      background: accent ? `rgba(124,58,237,0.2)` : "rgba(255,255,255,0.04)",
+      color: C.text,
+      cursor: "pointer",
+      fontSize: "13px",
+      transition: "background 0.18s"
+    }),
+    preview: {
+      width: "100%",
+      height: "420px",
+      border: `1px solid ${C.border}`,
+      borderRadius: "8px",
+      marginTop: "16px",
+      background: "#000"
+    },
+    errorBox: {
+      background: "rgba(239,68,68,0.1)",
+      border: "1px solid rgba(239,68,68,0.3)",
+      borderRadius: "8px",
+      padding: "12px 16px",
+      color: C.error,
+      fontSize: "13px"
+    },
+    streamBox: {
+      marginTop: "10px",
+      maxHeight: "160px",
+      overflowY: "auto",
+      background: "rgba(0,0,0,0.4)",
+      border: `1px solid ${C.border}`,
+      borderRadius: "8px",
+      padding: "10px 12px",
+      fontFamily: "'SF Mono', Consolas, monospace",
+      fontSize: "10px",
+      lineHeight: 1.5,
+      color: C.muted,
+      whiteSpace: "pre-wrap",
+      wordBreak: "break-all"
+    },
+    spinner: {
+      display: "inline-block",
+      width: "14px",
+      height: "14px",
+      border: "2px solid rgba(255,255,255,0.2)",
+      borderTopColor: "#fff",
+      borderRadius: "50%",
+      animation: "spin 0.7s linear infinite",
+      marginRight: "8px",
+      verticalAlign: "middle"
+    }
+  };
+  return /*#__PURE__*/React.createElement("div", {
+    style: s.root
+  }, /*#__PURE__*/React.createElement("style", null, `@keyframes spin { to { transform: rotate(360deg); } }`), /*#__PURE__*/React.createElement("div", {
+    style: s.header
+  }, /*#__PURE__*/React.createElement("div", {
+    style: s.title
+  }, "Claude × Web Audio"), /*#__PURE__*/React.createElement("div", {
+    style: s.headline
+  }, "Visualizer Generator"), /*#__PURE__*/React.createElement("div", {
+    style: s.sub
+  }, "Describe a visual style. Claude writes the entire visualizer from scratch.")), /*#__PURE__*/React.createElement("div", {
+    style: s.card
+  }, /*#__PURE__*/React.createElement("div", {
+    style: s.sectionLabel
+  }, "Choose a visual preset (optional)"), /*#__PURE__*/React.createElement("div", {
+    style: s.presetGrid
+  }, PRESETS.map(p => /*#__PURE__*/React.createElement("button", {
+    key: p.label,
+    style: s.presetBtn(selectedPreset?.label === p.label),
+    onClick: () => setSelectedPreset(prev => prev?.label === p.label ? null : p)
+  }, /*#__PURE__*/React.createElement("strong", {
+    style: {
+      display: "block",
+      marginBottom: "2px"
+    }
+  }, p.label), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: "11px",
+      opacity: 0.7
+    }
+  }, p.mod.split(".")[0])))), /*#__PURE__*/React.createElement("div", {
+    style: s.sectionLabel
+  }, "Custom instructions (optional)"), /*#__PURE__*/React.createElement("textarea", {
+    style: s.textarea,
+    placeholder: "e.g. Add a rotating DNA helix. Use a monospace font for labels. Make beats trigger screen shake...",
+    value: customMod,
+    onChange: e => setCustomMod(e.target.value)
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      height: "16px"
+    }
+  }), /*#__PURE__*/React.createElement("button", {
+    style: s.generateBtn(status === "loading"),
+    onClick: status === "loading" ? cancelGenerate : generate
+  }, status === "loading" ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("span", {
+    style: s.spinner
+  }), "Generating... (click to cancel)") : "✦ Generate Visualizer"), status === "loading" && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: "12px",
+      color: C.muted,
+      fontSize: "12px",
+      textAlign: "center"
+    }
+  }, "Writing ~500–800 lines of HTML/JS/CSS — ", (streamText.length / 1024).toFixed(1), "KB so far"), /*#__PURE__*/React.createElement("pre", {
+    style: s.streamBox
+  }, streamText.slice(-2000) || "…"))), status === "error" && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...s.resultCard,
+      ...{
+        padding: "16px"
+      }
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: s.errorBox
+  }, "⚠ ", errorMsg)), status === "done" && result && /*#__PURE__*/React.createElement("div", {
+    style: s.resultCard
+  }, /*#__PURE__*/React.createElement("div", {
+    style: s.sectionLabel
+  }, "✓ Visualizer ready — ", Math.round(result.length / 1024), "KB"), /*#__PURE__*/React.createElement("div", {
+    style: s.actionRow
+  }, /*#__PURE__*/React.createElement("button", {
+    style: s.actionBtn(true),
+    onClick: handleDownload
+  }, "↓ Download HTML"), /*#__PURE__*/React.createElement("button", {
+    style: s.actionBtn(false),
+    onClick: handlePreview
+  }, "▶ Preview"), /*#__PURE__*/React.createElement("button", {
+    style: s.actionBtn(false),
+    onClick: generate
+  }, "↺ Regenerate")), /*#__PURE__*/React.createElement("iframe", {
+    ref: iframeRef,
+    style: s.preview,
+    title: "Visualizer Preview",
+    sandbox: "allow-scripts allow-pointer-lock allow-downloads",
+    allow: "fullscreen; autoplay"
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: "12px",
+      color: C.muted,
+      fontSize: "11px",
+      lineHeight: 1.6
+    }
+  }, "Preview is sandboxed: load an audio file inside it to drive the visuals. Mic input needs the downloaded file opened locally or hosted (e.g. Netlify Drop).")));
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(VisualizerGenerator));
+
+</script>
+</body>
+</html>
